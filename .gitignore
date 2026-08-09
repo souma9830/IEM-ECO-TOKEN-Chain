@@ -1,0 +1,25 @@
+# Node modules
+node_modules/
+**/node_modules/
+
+# Environment files
+.env
+**/.env
+
+# Build artifacts
+dist/
+build/
+**/dist/
+**/build/
+
+# Hardhat artifacts
+blockchain/artifacts/
+blockchain/cache/
+
+# Logs
+*.log
+logs/
+
+# OS
+.DS_Store
+Thumbs.db
