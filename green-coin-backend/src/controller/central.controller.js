@@ -97,9 +97,11 @@ async function getPanchayatDetails(req, res) {
     const dustbins = await dustbinModel.find({ panchayat: id });
     const totalDustbins = dustbins.length;
     const activeDustbins = dustbins.filter(b => b.status !== 'offline').length;
+    
+    const dustbinIds = dustbins.map(b => b._id);
 
     const wasteResult = await wasteLogModel.aggregate([
-      { $match: { panchayat: new mongoose.Types.ObjectId(id) } },
+      { $match: { dustbinId: { $in: dustbinIds } } },
       {
         $group: {
           _id: null,

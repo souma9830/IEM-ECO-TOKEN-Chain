@@ -108,43 +108,96 @@ async function reduceCurrentFillLevel(req, res) {
   }
 }
 
-// ─── STEP 1: Arduino sends UID + Weight ──────────────────────────────────────
-// Creates a PendingDeposit session. Auto-expires in 120 seconds.
+// ─── SINGLE STEP: Arduino/IoT sends UID + Weight ─────────────────────────────
+// Points and blockchain GC tokens credited immediately. No image, no pending session.
 async function logWasteDeposit(req, res) {
   try {
     const { uid, weight, dustbinId } = req.body;
 
     if (!uid || weight === undefined || weight === null || !dustbinId) {
       return res.status(400).json({
-        message: "UID, weight, and dustbin ID are required"
+        message: "UID, weight, and dustbinId are required"
       });
     }
 
+    // 1. Validate user
     const user = await userModel.findOne({ uid: uid.toLowerCase() });
     if (!user) return res.status(404).json({ message: "User not found" });
     if (user.status && user.status !== 'approved') {
-      return res.status(403).json({ message: "Access Denied: Your registration is pending approval by the Panchayat." });
+      return res.status(403).json({ message: "Access Denied: Your registration is pending approval." });
     }
 
+    // 2. Validate dustbin
     const dustbin = await dustbinModel.findById(new mongoose.Types.ObjectId(dustbinId));
     if (!dustbin) return res.status(404).json({ message: "Dustbin not found" });
     if (dustbin.status && dustbin.status !== 'approved') {
       return res.status(403).json({ message: "This dustbin is pending approval by the Panchayat." });
     }
 
-    // Upsert: if a session already exists for this UID, overwrite it
-    await pendingDepositModel.findOneAndUpdate(
-      { uid: uid.toLowerCase() },
-      { uid: uid.toLowerCase(), weight, dustbinId, createdAt: new Date() },
-      { upsert: true, new: true }
+    // 3. Create waste log record
+    const weightNum = Number(weight);
+    const dustbinObjectId = new mongoose.Types.ObjectId(dustbinId);
+    
+    const wasteLog = await wasteLogModel.create({
+      userId: user._id,
+      uid: uid.toLowerCase(),
+      weight: weightNum,
+      dustbinId: dustbinObjectId
+    });
+
+
+    // 4. Calculate points from weight
+    const earnedPoints = calculateReward(weightNum);
+    console.log(`[Reward] UID=${uid}, Weight=${weightNum}g → Points=${earnedPoints}`);
+
+    // 5. Update user points (with daily reset logic)
+    const todayIST = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Kolkata",
+      year: "numeric", month: "2-digit", day: "2-digit"
+    }).format(new Date());
+
+    if (user.lastPointUpdateDate !== todayIST) {
+      user.pointsEarnedToday = 0;
+      user.lastPointUpdateDate = todayIST;
+    }
+
+    user.wasteDroppedToday += weightNum;
+    user.pointsEarnedToday += earnedPoints;
+    user.points += earnedPoints;
+    await user.save();
+
+    // 6. Update dustbin fill level
+    await dustbinModel.findByIdAndUpdate(
+      new mongoose.Types.ObjectId(dustbinId),
+      { $inc: { currentFillLevel: weightNum } }
     );
 
-    console.log(`[Session] Created pending deposit for UID=${uid}, Weight=${weight}g`);
+    // 7. Save reward record
+    if (earnedPoints > 0) {
+      await rewardModel.create({
+        userId: user._id,
+        wasteLogId: wasteLog._id,
+        points: earnedPoints,
+        weight: weightNum
+      });
+
+
+      // 8. Send blockchain GC token (fire-and-forget, won't block response)
+      if (user.walletAddress) {
+        console.log(`[Blockchain] Sending ${earnedPoints} GC to ${user.walletAddress}`);
+        sendReward(user.walletAddress, earnedPoints, user.uid);
+      } else {
+        console.log(`[Blockchain] No wallet address for UID=${uid}. DB points credited only.`);
+      }
+    }
 
     return res.status(201).json({
-      message: "Weight received. Please scan item photo within 2 minutes.",
+      message: "✅ Waste deposited & rewarded!",
       uid: uid.toLowerCase(),
-      weight
+      weight,
+      points: earnedPoints,
+      totalPoints: user.points,
+      wasteLog
     });
 
   } catch (err) {
@@ -152,8 +205,9 @@ async function logWasteDeposit(req, res) {
   }
 }
 
+
 // ─── STEP 2: Phone sends UID + Image ─────────────────────────────────────────
-// Verifies the photo with Gemini, then finalizes or rejects the deposit.
+// Validates image via Gemini AI and processes the deposit.
 async function completeDepositWithImage(req, res) {
   try {
     const { uid } = req.body;
@@ -161,7 +215,7 @@ async function completeDepositWithImage(req, res) {
     if (!uid) return res.status(400).json({ message: "UID is required" });
     if (!req.file) return res.status(400).json({ message: "Image is required" });
 
-    // 1. Find the pending session
+    // 1. Find the pending session (created by Arduino with UID + Weight)
     const pending = await pendingDepositModel.findOne({ uid: uid.toLowerCase() });
     if (!pending) {
       return res.status(404).json({
@@ -169,35 +223,7 @@ async function completeDepositWithImage(req, res) {
       });
     }
 
-    // 2. Ask Gemini to estimate the natural weight of the item
-    let estimate;
-    try {
-      estimate = await estimateWeightRange(req.file.buffer, req.file.mimetype);
-    } catch (geminiError) {
-      console.error("[Gemini Error]", geminiError.message);
-      return res.status(502).json({ message: "AI verification failed. Try again.", error: geminiError.message });
-    }
-    console.log(`[Gemini] Object: ${estimate.objectName}, Estimated: ${estimate.minGrams}g–${estimate.maxGrams}g`);
-    console.log(`[Sensor]  Actual weight from load cell: ${pending.weight}g`);
-
-    // 3. Cheat detection: allow 50% tolerance above the max estimated weight
-    // Set a floor of 150g for max estimated weight to prevent false cheat detection on small/light items (e.g. 40-50g) due to residual dirt, moisture, or scale calibration drift
-    const TOLERANCE = 1.5;
-    const maxAllowed = Math.max(estimate.maxGrams, 150) * TOLERANCE;
-    const isCheat = pending.weight > maxAllowed;
-
-    if (isCheat) {
-      // Clean up session and reject
-      await pendingDepositModel.deleteOne({ uid: uid.toLowerCase() });
-      return res.status(400).json({
-        message: "⚠️ Cheat detected! The measured weight is too high for this item.",
-        objectDetected: estimate.objectName,
-        estimatedMax: `${Math.max(estimate.maxGrams, 150)}g`,
-        measuredWeight: `${pending.weight}g`
-      });
-    }
-
-    // 4. Honest submission — finalise the deposit
+    // 2. Validate user and dustbin
     const user = await userModel.findOne({ uid: uid.toLowerCase() });
     if (!user) return res.status(404).json({ message: "User not found" });
     if (user.status && user.status !== 'approved') {
@@ -209,7 +235,31 @@ async function completeDepositWithImage(req, res) {
     if (dustbin.status && dustbin.status !== 'approved') {
       return res.status(403).json({ message: "This dustbin is pending approval by the Panchayat." });
     }
-    // Upload image to Cloudinary
+
+    // 3. Gemini AI Verification
+    let estimate;
+    try {
+      estimate = await estimateWeightRange(req.file.buffer, req.file.mimetype);
+    } catch (geminiError) {
+      console.error("[Gemini Error]", geminiError.message);
+      return res.status(502).json({ message: "AI verification failed. Try again.", error: geminiError.message });
+    }
+    console.log(`[Gemini] Object: ${estimate.objectName}, Estimated: ${estimate.minGrams}g–${estimate.maxGrams}g`);
+
+    // 4. Cheat Detection
+    const TOLERANCE = 1.5;
+    const maxAllowed = Math.max(estimate.maxGrams, 150) * TOLERANCE;
+    if (pending.weight > maxAllowed) {
+      await pendingDepositModel.deleteOne({ uid: uid.toLowerCase() });
+      return res.status(400).json({ 
+        message: "⚠️ Cheat detected! The measured weight is too high for this item.",
+        objectDetected: estimate.objectName,
+        estimatedMax: `${Math.max(estimate.maxGrams, 150)}g`,
+        measuredWeight: `${pending.weight}g`
+      });
+    }
+
+    // 5. Upload image to Cloudinary (optional — won't block deposit if it fails)
     let imageUrl = null;
     try {
       const b64 = req.file.buffer.toString("base64");
@@ -220,18 +270,16 @@ async function completeDepositWithImage(req, res) {
       });
       imageUrl = uploadResult.secure_url;
     } catch (uploadErr) {
-      console.warn("[Cloudinary] Image upload failed:", uploadErr.message);
-      // We continue even if upload fails — don't block the deposit
+      console.warn("[Cloudinary] Image upload failed (non-blocking):", uploadErr.message);
     }
 
-    // For hackathon demo: Always accept the full weight, ignore dustbin capacity so you don't fail live!
+    // 6. Credit points and blockchain based on weight
     const acceptedWeight = pending.weight;
-
     let wasteLog = null;
     let earnedPoints = 0;
-    let isMaxLimitReached = false;
 
     if (acceptedWeight > 0) {
+      // Create waste log record
       wasteLog = await wasteLogModel.create({
         userId: user._id,
         uid: uid.toLowerCase(),
@@ -240,12 +288,10 @@ async function completeDepositWithImage(req, res) {
         imageUrl
       });
 
+      // Calculate points from weight
       const potentialPoints = calculateReward(acceptedWeight);
-
+      
       // ── Bin-type vs AI-detected waste type ─────────────────────────────────
-      // dustbin.wasteType  → "wet" or "dry"  (set when the bin was created)
-      // estimate.wasteType → always "dry" for now (Gemini hardcoded)
-      // If they don't match the user placed waste in the WRONG bin → half reward
       const isWrongBin = estimate.wasteType !== dustbin.wasteType;
       const adjustedPotential = isWrongBin
         ? Math.floor(potentialPoints / 2)
@@ -257,13 +303,14 @@ async function completeDepositWithImage(req, res) {
           `Reward halved: ${potentialPoints} → ${adjustedPotential}`
         );
       }
-      // ───────────────────────────────────────────────────────────────────────
+      
+      earnedPoints = adjustedPotential;
+      console.log(`[Reward] UID=${uid}, Weight=${acceptedWeight}g → Points=${earnedPoints}`);
 
+      // Update user points
       const todayIST = new Intl.DateTimeFormat("en-CA", {
         timeZone: "Asia/Kolkata",
-        year: "numeric",
-        month: "2-digit",
-        day: "2-digit"
+        year: "numeric", month: "2-digit", day: "2-digit"
       }).format(new Date());
 
       if (user.lastPointUpdateDate !== todayIST) {
@@ -271,23 +318,32 @@ async function completeDepositWithImage(req, res) {
         user.lastPointUpdateDate = todayIST;
       }
 
-      // For hackathon demo: Unlimited daily points!
-      earnedPoints = adjustedPotential;
-      
       user.wasteDroppedToday += acceptedWeight;
       user.pointsEarnedToday += earnedPoints;
       user.points += earnedPoints;
       await user.save();
 
+      // Update dustbin fill level
       await dustbinModel.findByIdAndUpdate(
         new mongoose.Types.ObjectId(pending.dustbinId),
         { $inc: { currentFillLevel: acceptedWeight } }
       );
 
+      // Save reward record + send blockchain token
       if (earnedPoints > 0) {
-        await rewardModel.create({ userId: user._id, wasteLogId: wasteLog._id, points: earnedPoints, weight: acceptedWeight });
+        await rewardModel.create({
+          userId: user._id,
+          wasteLogId: wasteLog._id,
+          points: earnedPoints,
+          weight: acceptedWeight
+        });
+
+        // Send blockchain GC token (fire-and-forget, won't block response)
         if (user.walletAddress) {
+          console.log(`[Blockchain] Sending ${earnedPoints} GC to ${user.walletAddress}`);
           sendReward(user.walletAddress, earnedPoints, user.uid);
+        } else {
+          console.log(`[Blockchain] No wallet address set for UID=${uid}. Skipping token mint.`);
         }
       }
     }
@@ -296,13 +352,8 @@ async function completeDepositWithImage(req, res) {
     await pendingDepositModel.deleteOne({ uid: uid.toLowerCase() });
 
     return res.status(201).json({
-      message: isMaxLimitReached && earnedPoints === 0
-        ? "Max limit exceeded. Try tomorrow."
-        : "✅ Waste verified & rewarded!",
+      message: "✅ Waste deposited & rewarded!",
       objectDetected: estimate.objectName,
-      detectedWasteType: estimate.wasteType,
-      binWasteType: dustbin.wasteType,
-      wrongBin: estimate.wasteType !== dustbin.wasteType,
       weight: acceptedWeight,
       points: earnedPoints,
       imageUrl,

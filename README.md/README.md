@@ -184,8 +184,9 @@ RFID cards are fast (tap and go), cheap, and already used in college ID systems.
 
 | Role | How to Get It | What They Can Do |
 |------|--------------|-----------------|
-| **Student** | Register on the app | Deposit waste, earn GC, spend at marketplace |
-| **Admin** | Promoted by another admin | Manage users, bins, products, view analytics |
+| **Student (User)** | Register on the app under a Panchayat | Deposit waste, earn GC, spend at marketplace |
+| **Panchayat Admin** | Registers Panchayat, approved by Central | Manage local users, dustbins, products, view Panchayat analytics |
+| **Central Admin** | Top-level authority (e.g. Government) | Oversee all Panchayats, approve/reject Panchayat registrations, view global stats |
 
 ---
 
